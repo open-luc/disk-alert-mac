@@ -20,12 +20,18 @@ final class EjectSession: ObservableObject {
     /// Where each button is drawn, in the window's content view from its top left. For the UI test.
     var buttonFrames: [String: CGRect] = [:]
 
-    private var quitting: [NSRunningApplication] = []
-    private var quitStarted = Date()
-    private var timer: Timer?
+    /// Apps Quit Apps & Eject is waiting on, by name.
+    @Published private(set) var quittingNames: [String] = []
+    /// While the first eject attempt runs: the buttons show once it's clear something is using the
+    /// drive, or after a few seconds, so nobody has to wait for macOS to answer to act.
+    @Published private(set) var actionsReady = false
     private var window: NSWindow?
     private let onFinish: () -> Void
     private let isSample: Bool
+    /// Bumped whenever a step starts or is cancelled; a background step whose number is out of date
+    /// finishes quietly.
+    private var step = 0
+    private let stopFlag = StopFlag()
 
     /// Open sessions, kept alive while their window is up.
     private(set) static var open: [EjectSession] = []
@@ -59,10 +65,28 @@ final class EjectSession: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
             if session.ejecting && session.window == nil { session.show() }
         }
+        // macOS can take a long time to say no to a busy drive. Meanwhile the window already lists
+        // what's using it (found separately, in under a second) and offers the buttons, so there's
+        // no waiting on macOS to act. If macOS then manages to eject it after all, the window closes.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+            if session.ejecting { session.actionsReady = true }
+        }
+        session.scanning = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let found = Self.scan(volumes, extra: [])
+            DispatchQueue.main.async {
+                guard session.ejecting else { return }
+                session.users = found
+                session.scanning = false
+                if found.contains(where: { $0.kind != .macOS }) { session.actionsReady = true }
+            }
+        }
         DispatchQueue.global(qos: .userInitiated).async {
             let result = Self.tryEjecting(volumes)
             DispatchQueue.main.async {
+                guard session.ejecting else { return }   // a button was pressed meanwhile
                 session.ejecting = false
+                session.actionsReady = true
                 session.volumes = result.stillThere
                 if result.stillThere.isEmpty { return session.finish() }
                 if session.window == nil { session.show() }
@@ -73,14 +97,74 @@ final class EjectSession: ObservableObject {
 
     // MARK: Actions
 
+    /// Quits every app using the drive and ejects it, in one press: it keeps going, round after
+    /// round, until the drive is out or nothing more can be quit (see CarefulEject). Only then does
+    /// it say what's still holding the drive.
     func quitAppsAndEject() {
-        quitting = users.filter(\.canQuit).compactMap { NSRunningApplication(processIdentifier: $0.id) }
-        // A normal quit, the same as ⌘Q: apps save, or ask to.
-        quitting.forEach { $0.terminate() }
+        let mine = beginStep()
+        ejecting = false
         phase = .quitting
-        quitStarted = Date()
         error = nil
-        startTimer()
+        status = nil
+        quittingNames = users.filter(\.canQuit).map(\.name)
+        let pending = volumes
+        let known = users
+        let flag = stopFlag
+        DispatchQueue.global(qos: .userInitiated).async {
+            var results: [(MountedVolume, CarefulEject.Outcome)] = []
+            for v in pending {
+                let outcome = CarefulEject.quitAppsAndEject(
+                    v.url.path, known: pending.count == 1 ? known : [], grace: 600,
+                    progress: { p in
+                        DispatchQueue.main.async {
+                            guard mine == self.step else { return }
+                            switch p {
+                            case .ejecting:
+                                self.quittingNames = []
+                                self.phase = .quitting
+                            case .quitting(let names, let waited):
+                                self.quittingNames = names
+                                // Past a few seconds, an app is probably asking to save.
+                                self.phase = waited > 3 ? .stillOpen : .quitting
+                            }
+                        }
+                    },
+                    cancelled: { flag.isSet })
+                results.append((v, outcome))
+                if outcome.cancelled { break }
+            }
+            DispatchQueue.main.async {
+                guard mine == self.step else { return }
+                self.finishQuitting(results)
+            }
+        }
+    }
+
+    private func finishQuitting(_ results: [(MountedVolume, CarefulEject.Outcome)]) {
+        let left = results.filter { !$0.1.ejected }
+        volumes = volumes.filter { v in !results.contains { $0.0 == v && $0.1.ejected } }
+        if volumes.isEmpty { return finish() }
+        let quit = results.flatMap(\.1.quit)
+        let didntQuit = results.flatMap(\.1.didntQuit)
+        var seen = Set<pid_t>()
+        users = left.flatMap(\.1.stillUsing).filter { seen.insert($0.id).inserted }
+        quittingNames = didntQuit
+        phase = didntQuit.isEmpty ? .blocked : .stillOpen
+        let time = Date().formatted(date: .omitted, time: .standard)
+        status = quit.isEmpty
+            ? "Still in use (checked at \(time))."
+            : "Quit \(Self.list(quit)), but it’s still in use (checked at \(time))."
+        shake()
+    }
+
+    static func list(_ names: [String]) -> String { EjectWords.list(names) }
+
+    /// Starts a new step and stops any still running.
+    private func beginStep() -> Int {
+        stopFlag.set()
+        stopFlag.reset()
+        step += 1
+        return step
     }
 
     /// The question shown before Force Eject, while it's up. For the UI test.
@@ -121,7 +205,8 @@ final class EjectSession: ObservableObject {
     /// without holding the window open.
     func forceEject() {
         guard !forcing else { return }
-        stopTimer()
+        _ = beginStep()
+        ejecting = false
         error = nil
         forcing = true
         let pending = volumes
@@ -144,14 +229,15 @@ final class EjectSession: ObservableObject {
     }
 
     func tryAgain() {
-        stopTimer()
+        _ = beginStep()
         phase = .blocked
         error = nil
         retry()
     }
 
     func cancel() {
-        stopTimer()
+        _ = beginStep()
+        ejecting = false
         finish()
     }
 
@@ -165,11 +251,10 @@ final class EjectSession: ObservableObject {
         var stillThere: [MountedVolume] = []
         var dissenters: [DriveUser] = []
         for v in volumes {
-            guard let disk = VolumeInfo.wholeDisk(atMountPoint: v.url.path) else { continue }   // gone already
-            let r = DriveUsers.run("/usr/sbin/diskutil", ["eject", disk])
-            if r.status != 0 && VolumeInfo.isMounted(v.url.path) {
+            let r = CarefulEject.tryOnce(v.url.path)
+            if !r.ejected {
                 stillThere.append(v)
-                dissenters += DriveUsers.dissenters(inEjectError: r.output)
+                dissenters += r.dissenters
             }
         }
         return (stillThere, dissenters)
@@ -249,35 +334,8 @@ final class EjectSession: ObservableObject {
         window.animator().setFrameOrigin(origin)
     }
 
-    private func startTimer() {
-        timer?.invalidate()
-        let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in self?.checkQuitting() }
-        RunLoop.main.add(t, forMode: .common)
-        timer = t
-    }
-
-    private func stopTimer() {
-        timer?.invalidate()
-        timer = nil
-    }
-
-    /// Once every app has quit, ejects. If some are still open after a few seconds, says which;
-    /// they may be asking to save, so ejecting still happens by itself if they quit later.
-    private func checkQuitting() {
-        quitting.removeAll { $0.isTerminated }
-        if quitting.isEmpty {
-            stopTimer()
-            phase = .blocked
-            retry()
-            return
-        }
-        if phase == .quitting && Date().timeIntervalSince(quitStarted) > 3 {
-            phase = .stillOpen
-            scanInBackground(extra: [])
-        }
-    }
-
     private func finish() {
+        stopFlag.set()
         changes = nil
         window?.orderOut(nil)
         window = nil
@@ -382,8 +440,7 @@ final class EjectSession: ObservableObject {
     private var quittableNames: [String] {
         let listed = users.filter(\.canQuit).map(\.name)
         guard phase == .stillOpen else { return listed }
-        let open = quitting.compactMap(\.localizedName)
-        return open.isEmpty ? listed : open
+        return quittingNames.isEmpty ? listed : quittingNames
     }
 
     var title: String {
@@ -405,10 +462,11 @@ final class EjectSession: ObservableObject {
         let it = volumes.count == 1 ? "it" : "them"
         switch phase {
         case .quitting:
-            return "Quitting apps… Any with unsaved changes will ask to save first."
+            if quittingNames.isEmpty { return "Ejecting… Checking nothing else is using \(it)." }
+            return "Quitting \(Self.list(quittingNames))… Any with unsaved changes will ask to save first. Ejects as soon as everything has let go."
         case .stillOpen:
             let they = quittableNames.count == 1 ? "It" : "They"
-            return "\(they) may be waiting for you to save, or not responding. Close \(they == "It" ? "it" : "them") yourself and Try Again, or Force Eject."
+            return "\(they) may be waiting for you to save, or not responding. Ejecting carries on by itself once \(they == "It" ? "it quits" : "they quit"). Or Force Eject now."
         case .blocked:
             if ejecting { return "Waiting for macOS to let go of \(it)…" }
             if scanning && users.isEmpty { return "Checking what’s using \(it)…" }
@@ -427,6 +485,9 @@ final class EjectSession: ObservableObject {
     }
 
     var offerQuit: Bool { phase == .blocked && users.contains(where: \.canQuit) }
+
+    /// Whether the buttons show yet.
+    var showActions: Bool { !ejecting || actionsReady }
 }
 
 // MARK: - The window's content
@@ -460,8 +521,15 @@ struct EjectBlockedView: View {
             }
             .fixedSize(horizontal: false, vertical: true)
 
-            if session.ejecting {
+            if session.ejecting && session.users.isEmpty {
                 ProgressView().controlSize(.small).frame(maxWidth: .infinity, minHeight: 44)
+            } else if session.ejecting {
+                // macOS hasn't answered yet, but what's using the drive is already known.
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Still asking macOS. Using it now:").font(.system(size: 12)).foregroundStyle(.secondary)
+                }
+                list
             } else if session.scanning && session.users.isEmpty {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
@@ -487,7 +555,7 @@ struct EjectBlockedView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            if !session.ejecting {
+            if session.showActions {
             buttons
 
             Button(session.showDifferences ? "Hide the differences" : "What’s the difference?") {
@@ -541,7 +609,9 @@ struct EjectBlockedView: View {
                         .keyboardShortcut(.defaultAction)
                 }
                 wide(session.forcing ? "Ejecting…" : "Force Eject", destructive: true, spinning: session.forcing) { session.confirmForceEject() }
-                if session.offerQuit {
+                if session.ejecting {
+                    // Already trying: no Try Again until macOS answers.
+                } else if session.offerQuit {
                     wide(tryTitle, spinning: session.checking) { session.tryAgain() }
                 } else {
                     wide(tryTitle, prominent: true, spinning: session.checking) { session.tryAgain() }
@@ -550,7 +620,8 @@ struct EjectBlockedView: View {
             case .quitting:
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text("Waiting for apps to quit…").font(.system(size: 12)).foregroundStyle(.secondary)
+                    Text(session.quittingNames.isEmpty ? "Ejecting…" : "Waiting for \(EjectSession.list(session.quittingNames)) to quit…")
+                        .font(.system(size: 12)).foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, minHeight: 28)
                 wide(session.forcing ? "Ejecting…" : "Force Eject", destructive: true, spinning: session.forcing) { session.confirmForceEject() }
@@ -650,7 +721,7 @@ struct DriveUserRow: View {
 struct DifferencesView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            item("Quit Apps & Eject", "Quits each app normally, the same as ⌘Q. Apps finish what they were writing and ask to save anything unsaved, so nothing is lost. Quitting an app closes all of its windows, not just the files on this drive.")
+            item("Quit Apps & Eject", "Quits each app normally, the same as ⌘Q. Apps finish what they were writing and ask to save anything unsaved, so nothing is lost. It keeps going until the drive ejects: if another app turns up using it, that one quits too. Quitting an app closes all of its windows, not just the files on this drive.")
             item("Force Eject", "Ejects the drive now and leaves the apps running, but they lose access to its files. macOS still closes the drive properly, so it stays intact. Anything an app was in the middle of saving can be lost or damaged. If you were only viewing something, like a photo in Preview, it’s harmless, though the app may keep showing what it had already loaded.", red: true)
             item("Try Again", "Tries once more. Use it after closing things yourself, or after waiting for macOS to finish with the drive.")
             Divider()
@@ -669,4 +740,13 @@ struct DifferencesView: View {
             Text(text).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }
+}
+
+/// A flag background work checks to stop early.
+final class StopFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
+    func set() { lock.lock(); value = true; lock.unlock() }
+    func reset() { lock.lock(); value = false; lock.unlock() }
 }

@@ -120,5 +120,39 @@ do {
     check(ReleaseNotes.plain(notes) == "What's new:\n• Something", "the fingerprint never shows in the notes")
 }
 
+// MARK: Overnight
+
+do {
+    var cal = Calendar(identifier: .gregorian); cal.timeZone = TimeZone(identifier: "America/Toronto")!
+    func at(_ d: Int, _ h: Int, _ m: Int) -> Date { cal.date(from: DateComponents(year: 2026, month: 12, day: d, hour: h, minute: m))! }
+    check(Overnight.next(minutes: 120, after: at(5, 23, 0), calendar: cal) == at(6, 2, 0), "11 PM, eject at 2 AM: tonight, 3 hours away")
+    check(Overnight.next(minutes: 120, after: at(6, 1, 59), calendar: cal) == at(6, 2, 0), "1:59 AM: in a minute")
+    check(Overnight.next(minutes: 120, after: at(6, 2, 0), calendar: cal) == at(7, 2, 0), "exactly 2 AM, once it has run: tomorrow night")
+    check(Overnight.next(minutes: 23 * 60 + 30, after: at(5, 9, 0), calendar: cal) == at(5, 23, 30), "11:30 PM, asked in the morning: tonight")
+
+    let due = at(6, 2, 0), idle = 3600.0
+    check(Overnight.decide(due: due, now: at(6, 1, 0), warned: false, idleFor: idle) == .wait, "an hour before: nothing yet")
+    check(Overnight.decide(due: due, now: at(6, 1, 56), warned: false, idleFor: idle) == .warn, "4 minutes before: warns, with Skip Tonight")
+    check(Overnight.decide(due: due, now: at(6, 1, 57), warned: true, idleFor: idle) == .wait, "warns only once")
+    check(Overnight.decide(due: due, now: at(6, 2, 0), warned: true, idleFor: idle) == .run, "on time, nobody at the Mac: ejects")
+    check(Overnight.decide(due: due, now: at(6, 2, 9), warned: true, idleFor: idle) == .run, "a few minutes late (the timer, a dark wake): still ejects")
+    check(Overnight.decide(due: due, now: at(6, 8, 30), warned: true, idleFor: idle) == .skipMissed,
+          "asleep at 2 AM, woken at 8:30: never ejects under you")
+    check(Overnight.decide(due: due, now: at(6, 2, 0), warned: true, idleFor: 10) == .postpone(at(6, 2, 15)),
+          "someone typing at 2 AM: waits 15 minutes")
+
+    check(Overnight.covers(driveID: "A", isDiskImage: false, chosen: []), "every drive: covers a drive")
+    check(!Overnight.covers(driveID: "A", isDiskImage: true, chosen: []), "never a disk image")
+    check(Overnight.covers(driveID: "A", isDiskImage: false, chosen: ["A"]) && !Overnight.covers(driveID: "B", isDiskImage: false, chosen: ["A"]),
+          "chosen drives only: just those")
+
+    print("Lid closed: when to eject and sleep")
+    check(Overnight.lidDanger(lidClosed: true, batteryOnBattery: 19, hot: false) == .lowBattery(19), "lid closed, battery at 19%: ejects")
+    check(Overnight.lidDanger(lidClosed: true, batteryOnBattery: 20, hot: false) == nil, "lid closed, battery at 20%: stays awake")
+    check(Overnight.lidDanger(lidClosed: true, batteryOnBattery: nil, hot: false) == nil, "lid closed, on power: stays awake")
+    check(Overnight.lidDanger(lidClosed: true, batteryOnBattery: nil, hot: true) == .hot, "lid closed, hot: ejects")
+    check(Overnight.lidDanger(lidClosed: false, batteryOnBattery: 5, hot: true) == nil, "lid open: never (someone is there)")
+}
+
 print(failures == 0 ? "\nAll tests passed." : "\n\(failures) test(s) failed.")
 exit(failures == 0 ? 0 : 1)

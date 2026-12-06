@@ -41,6 +41,9 @@ final class AppModel: ObservableObject {
         didSet {
             guard settings != oldValue, !isSample else { return }
             Store.save(settings, to: DiskAlert.settingsURL)
+            // The agent keeps the Mac awake and runs the scheduled eject; it picks this up at once.
+            DistributedNotificationCenter.default().postNotificationName(
+                AppSettings.changedNotice, object: nil, userInfo: nil, deliverImmediately: true)
             if settings.enabled != oldValue.enabled {
                 settings.enabled ? AgentControl.enable() : AgentControl.disable()
             }
@@ -143,6 +146,50 @@ final class AppModel: ObservableObject {
         settings.driveRules.removeValue(forKey: id)
         refresh()
     }
+
+    // MARK: Overnight
+
+    /// Connected drives the overnight options cover right now, by name.
+    var overnightDrivesConnected: [String] {
+        let chosen = settings.overnightDrives
+        let known = drives
+        return mountedVolumes.filter { v in
+            let id = known.first { $0.name == v.name }?.id ?? v.name
+            return Overnight.covers(driveID: id, isDiskImage: v.category == .diskImage, chosen: chosen)
+        }.map(\.name)
+    }
+
+    /// "Keeping awake · Ejects at 2:00 AM", for the menu. Nil when neither is on.
+    var overnightStatus: String? {
+        guard settings.enabled else { return nil }
+        var parts: [String] = []
+        let k = keepingAwake
+        if k.on { parts.append(k.lidClosed ? "Keeping Mac awake, even with the lid closed" : "Keeping Mac awake") }
+        if settings.scheduledEject { parts.append("Ejects at \(Overnight.clock(minutes: settings.scheduledEjectMinutes))") }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    /// `--icon-preview awake|lid`: shows that menu bar icon, for checking how it looks.
+    let iconPreview: MenuBarIcon.State? = {
+        let a = CommandLine.arguments
+        guard let i = a.firstIndex(of: "--icon-preview"), i + 1 < a.count else { return nil }
+        return MenuBarIcon.State(rawValue: a[i + 1])
+    }()
+
+    /// Keeping the Mac awake right now, and whether that includes with the lid closed.
+    var keepingAwake: (on: Bool, lidClosed: Bool) {
+        guard settings.enabled, settings.keepAwake, !overnightDrivesConnected.isEmpty else { return (false, false) }
+        return (true, settings.keepAwakeLidClosed && LidHelper.isInstalled)
+    }
+
+    var menuBarIconState: MenuBarIcon.State {
+        if let p = iconPreview { return p }
+        guard settings.enabled else { return .paused }
+        let k = keepingAwake
+        return k.lidClosed ? .lidClosed : k.on ? .awake : .normal
+    }
+
+    func coversDrive(_ id: String) -> Bool { settings.overnightDrives.isEmpty || settings.overnightDrives.contains(id) }
 
     // MARK: Rules
 

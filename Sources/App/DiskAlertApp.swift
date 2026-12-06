@@ -11,7 +11,7 @@ struct DiskAlertApp: App {
         MenuBarExtra {
             MenuView().environmentObject(model)
         } label: {
-            Image(systemName: model.settings.enabled ? "externaldrive.fill" : "externaldrive")
+            MenuBarIcon.view(model.menuBarIconState)
                 .accessibilityLabel("Disk Alert")
         }
         .menuBarExtraStyle(.window)
@@ -24,6 +24,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppDelegate.shared = self
+        if AppModel.shared.iconPreview != nil { return }   // only shows the menu bar icon
         if Snapshots.isActive {
             Snapshots.run()
             return
@@ -78,6 +79,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             add("General", "gearshape", GeneralTab())
             add("Drives", "externaldrive", DrivesTab())
+            add("Sleep", "moon.zzz", SleepTab())
             add("Custom Sounds", "speaker.wave.2", SoundsTab())
 
             let window = NSWindow(contentViewController: tabs)

@@ -14,7 +14,9 @@ PRERELEASE="${PRERELEASE:-}"
 SOURCE_HASH="${SOURCE_HASH:-$(git ls-tree -r HEAD -- Sources Resources scripts/build.sh scripts/make-icon.swift VERSION 2>/dev/null | git hash-object --stdin 2>/dev/null | cut -c1-12)}"
 FULL_VERSION="$VERSION${PRERELEASE:+-$PRERELEASE}"
 MIN_OS="15.0"
-OUT="build"
+# Where the app goes. scripts/local.sh points this off the project drive when that drive is
+# exFAT or FAT, where macOS adds ._ files inside the app that break its signature.
+OUT="${DISK_ALERT_BUILD:-build}"
 APP="$OUT/Disk Alert.app"
 AGENT="$APP/Contents/Library/LoginItems/Disk Alert Agent.app"
 
@@ -38,6 +40,11 @@ compile() { # compile <output> <sources...>
 
 echo "Building agent…"
 compile "$AGENT/Contents/MacOS/DiskAlertAgent" Sources/Shared/*.swift Sources/Agent/*.swift
+
+echo "Building lid helper…"
+compile "$APP/Contents/MacOS/DiskAlertLidHelper" Sources/LidHelper/*.swift
+mkdir -p "$APP/Contents/Resources/LidHelper"
+cp Resources/LidHelper/install.sh "$APP/Contents/Resources/LidHelper/install.sh"
 
 echo "Building app…"
 compile "$APP/Contents/MacOS/DiskAlert" Sources/Shared/*.swift Sources/App/*.swift
@@ -90,6 +97,7 @@ cat > "$AGENT/Contents/Info.plist" <<EOF
 EOF
 
 echo "Signing (ad hoc)…"
+codesign --force --sign - --timestamp=none --identifier app.diskalert.lidhelper "$APP/Contents/MacOS/DiskAlertLidHelper"
 codesign --force --sign - --timestamp=none "$AGENT"
 codesign --force --sign - --timestamp=none "$APP"
 codesign --verify --deep --strict "$APP"

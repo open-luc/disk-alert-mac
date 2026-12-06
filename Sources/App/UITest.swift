@@ -7,6 +7,7 @@ enum UITest {
     static let isActive = CommandLine.arguments.contains("--ui-test-eject")
         || CommandLine.arguments.contains("--ui-test-update")
         || CommandLine.arguments.contains("--ui-test-scroll")
+        || CommandLine.arguments.contains("--ui-test-quit")
 
     /// DiskAlert --ui-test-scroll: sends mouse-wheel notches to the release notes box (with a long
     /// list) and checks each one moves it straight away, all the way to the end.
@@ -70,13 +71,46 @@ enum UITest {
 
     private static var mountPoint: String {
         let args = CommandLine.arguments
-        guard let i = args.firstIndex(of: "--ui-test-eject"), i + 1 < args.count else { return "" }
+        guard let i = args.firstIndex(where: { $0 == "--ui-test-eject" || $0 == "--ui-test-quit" }), i + 1 < args.count else { return "" }
         return args[i + 1]
+    }
+
+    /// DiskAlert --ui-test-quit <mount point>: with several apps using the drive (one of them only
+    /// starting to after the window has listed what's using it), one click on Quit Apps & Eject must
+    /// quit them all and eject the drive. It used to quit one app per click.
+    static func runQuit() {
+        NSApp.setActivationPolicy(.accessory)
+        let path = mountPoint
+        let volume = MountedVolume(url: URL(fileURLWithPath: path), name: (path as NSString).lastPathComponent,
+                                   free: 0, total: 0, category: .drive)
+        var finished = false
+        let pressed = Date()
+        EjectSession.eject([volume]) { finished = true }
+        waitUntil({ EjectSession.open.first?.shownWindow?.isVisible == true }) { opened in
+            guard opened, let session = EjectSession.open.first, let window = session.shownWindow else {
+                check(false, "the window opens for a drive that's in use"); return done()
+            }
+            waitUntil({ session.showActions && session.offerQuit }) { ready in
+                let listed = session.users.filter(\.canQuit).map(\.name)
+                check(ready, String(format: "Quit Apps & Eject is offered %.1f s after Eject, listing %@", Date().timeIntervalSince(pressed), listed.joined(separator: ", ")))
+                capture(window, as: "quit-before")
+                guard click("Quit Apps & Eject", in: window) else { return done() }
+                let clicked = Date()
+                after(1) { if window.isVisible { capture(window, as: "quit-during") } }
+                waitUntil({ finished }, timeout: 45) { _ in
+                    check(!VolumeInfo.isMounted(mountPoint), String(format: "one click quit every app and ejected the drive (%.1f s)", Date().timeIntervalSince(clicked)))
+                    check(finished && !window.isVisible, "and the window closed by itself")
+                    if !finished { print("      (still showing: \(session.title) — \(session.summary) — \(session.status ?? ""))") }
+                    done()
+                }
+            }
+        }
     }
 
     static func run() {
         if updateTestDMG != nil { return runUpdate() }
         if CommandLine.arguments.contains("--ui-test-scroll") { return runScroll() }
+        if CommandLine.arguments.contains("--ui-test-quit") { return runQuit() }
         NSApp.setActivationPolicy(.accessory)
         let path = mountPoint
         let volume = MountedVolume(url: URL(fileURLWithPath: path), name: (path as NSString).lastPathComponent,
@@ -96,6 +130,8 @@ enum UITest {
         waitUntil({ EjectSession.open.first?.shownWindow?.isVisible == true }) { opened in
             guard opened, let session = EjectSession.open.first, let window = session.shownWindow else {
                 check(false, "the window opens for a drive that's in use")
+                let s = EjectSession.open.first
+                print("      (sessions open: \(EjectSession.open.count), finished: \(finished), still mounted: \(VolumeInfo.isMounted(mountPoint)), window: \(s?.shownWindow.map { "\($0.isVisible) on screen \($0.isOnActiveSpace)" } ?? "none"), title: \(s?.title ?? "-"))")
                 return done()
             }
             let openedAfter = Date().timeIntervalSince(pressed)
@@ -270,9 +306,9 @@ enum UITest {
         if !ok { failures += 1 }
     }
 
-    /// Checks every 0.1 s until the condition holds (true) or 15 s pass (false).
-    private static func waitUntil(_ condition: @escaping () -> Bool, then next: @escaping (Bool) -> Void) {
-        let deadline = Date().addingTimeInterval(15)
+    /// Checks every 0.1 s until the condition holds (true) or `timeout` seconds pass (false).
+    private static func waitUntil(_ condition: @escaping () -> Bool, timeout: TimeInterval = 15, then next: @escaping (Bool) -> Void) {
+        let deadline = Date().addingTimeInterval(timeout)
         func poll() {
             if condition() { return next(true) }
             if Date() > deadline { return next(false) }

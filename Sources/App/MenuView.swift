@@ -95,6 +95,23 @@ struct MenuView: View {
                 Text(model.settings.enabled ? "Watching for drives" : "Paused")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                if let overnight = model.overnightStatus {
+                    Label {
+                        Text(overnight)
+                    } icon: {
+                        // The same blue or green dot as the menu bar icon while keeping the Mac awake.
+                        let k = model.keepingAwake
+                        if k.on {
+                            Circle().fill(Color(nsColor: k.lidClosed ? MenuBarIcon.dotGreen : MenuBarIcon.dotBlue))
+                                .frame(width: 7, height: 7)
+                        } else {
+                            Image(systemName: "moon.zzz.fill")
+                        }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                }
             }
             Spacer()
             Toggle("Disk alerts", isOn: $model.settings.enabled)

@@ -122,6 +122,17 @@ struct AppSettings: Codable, Equatable {
     var appearance: AppearanceMode = .system
     var categoryRules: [String: DriveRule] = AppSettings.defaultCategoryRules
     var driveRules: [String: DriveRule] = [:]
+    /// Keep the Mac from sleeping while a covered drive is connected. The screen can still turn off.
+    var keepAwake = false
+    /// With keepAwake: also stop the lid from putting the Mac to sleep (pmset disablesleep, set by the
+    /// lid helper installed with the admin password).
+    var keepAwakeLidClosed = false
+    /// Eject covered drives every day at `scheduledEjectMinutes` past midnight.
+    var scheduledEject = false
+    var scheduledEjectMinutes = 120
+    var scheduledEjectMode: ScheduledEjectMode = .quitThenForce
+    /// The drives the two options above cover, by ID. Empty means every drive (never disk images).
+    var overnightDrives: [String] = []
 
     static let defaultCategoryRules: [String: DriveRule] = [DriveCategory.diskImage.rawValue: DriveRule(connect: "Purr", eject: "Purr")]
 
@@ -143,7 +154,16 @@ struct AppSettings: Codable, Equatable {
         appearance = try c.decodeIfPresent(AppearanceMode.self, forKey: .appearance) ?? d.appearance
         categoryRules = try c.decodeIfPresent([String: DriveRule].self, forKey: .categoryRules) ?? d.categoryRules
         driveRules = try c.decodeIfPresent([String: DriveRule].self, forKey: .driveRules) ?? [:]
+        keepAwake = try c.decodeIfPresent(Bool.self, forKey: .keepAwake) ?? d.keepAwake
+        keepAwakeLidClosed = try c.decodeIfPresent(Bool.self, forKey: .keepAwakeLidClosed) ?? d.keepAwakeLidClosed
+        scheduledEject = try c.decodeIfPresent(Bool.self, forKey: .scheduledEject) ?? d.scheduledEject
+        scheduledEjectMinutes = try c.decodeIfPresent(Int.self, forKey: .scheduledEjectMinutes) ?? d.scheduledEjectMinutes
+        scheduledEjectMode = (try? c.decodeIfPresent(ScheduledEjectMode.self, forKey: .scheduledEjectMode)) ?? d.scheduledEjectMode
+        overnightDrives = try c.decodeIfPresent([String].self, forKey: .overnightDrives) ?? []
     }
+
+    /// Posted by the app when settings change, so the agent picks them up at once.
+    static let changedNotice = Notification.Name("app.diskalert.settingsChanged")
 
     func defaultSound(connect: Bool) -> String { connect ? connectSound : ejectSound }
 
@@ -304,11 +324,23 @@ enum VolumeInfo {
 
     /// The system's list of mounted file systems. Reading it never opens or looks inside
     /// any drive, so macOS has no reason to ask for removable-volume access.
+    ///
+    /// Read into a buffer of its own each time. getmntinfo shares one buffer across the whole
+    /// process, so two threads reading it at once (the eject and the scan of what's using the drive
+    /// run side by side) could get a half-rewritten list: a drive that looked unmounted, or another
+    /// drive's device name.
     private static func mountTable() -> [statfs] {
-        var list: UnsafeMutablePointer<statfs>?
-        let count = Int(getmntinfo(&list, MNT_NOWAIT))
-        guard count > 0, let list else { return [] }
-        return (0..<count).map { list[$0] }
+        for _ in 0..<3 {
+            let count = getfsstat(nil, 0, MNT_NOWAIT)
+            guard count > 0 else { return [] }
+            let room = Int(count) + 8
+            let buffer = UnsafeMutablePointer<statfs>.allocate(capacity: room)
+            defer { buffer.deallocate() }
+            let got = getfsstat(buffer, Int32(room * MemoryLayout<statfs>.stride), MNT_NOWAIT)
+            // A full buffer means a drive mounted in between: read again with room for it.
+            if got >= 0 && Int(got) < room { return (0..<Int(got)).map { buffer[$0] } }
+        }
+        return []
     }
 
     private static func mountPoint(of entry: statfs) -> String {
